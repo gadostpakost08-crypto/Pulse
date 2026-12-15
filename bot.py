@@ -1,4 +1,5 @@
 """ПУЛЬС • Telegram. Одна очередь, четыре слота, время Алматы."""
+import re
 import asyncio
 import io
 import gzip
@@ -343,9 +344,9 @@ def diagnose_error(code, detail):
 
 def button(text,key):
     item={"text":text,"callback_data":key}
-    if key in ("start","preview","check","makecopy"):
+    if key in ("start","preview","check","makecopy","addchat"):
         item["style"]="primary"
-    elif key.startswith(("save:","go:")):
+    elif key.startswith(("save:","go:","addok:")):
         item["style"]="success"
     elif key=="pause" or key.startswith("apply:"):
         item["style"]="danger"
@@ -594,6 +595,64 @@ class Bot:
             "\n\nВосстановить в пустую базу? Рассылка останется на паузе. Группам нужно заново дать /enable.",
             [[button("Восстановить","apply:"+nonce)],BACK])
 
+    async def add_chat(self,raw,mid=None,confirm=None):
+        self.form=self.clock=None
+        back=[button("‹  Чаты","rooms:0")]
+        retry=[[button("Ввести другой ID","addchat")],back]
+        if not re.fullmatch(r"-100[0-9]{1,12}",raw.strip()):
+            self.form=("chatid",)
+            return await self.tell("Пришли один ID группы, например -1001234567890. Сохрани минус.",[back],mid=mid)
+        cid=int(raw)
+        try:
+            chat=await self.api("getChat",chat_id=cid)
+            if chat.get("id")!=cid or chat.get("type") not in ("group","supergroup"):
+                return await self.tell("Нужен ID группы или супергруппы. Каналы не поддерживаются.",retry,mid=mid)
+            member=await self.api("getChatMember",chat_id=cid,user_id=self.me["id"])
+            status=member.get("status")
+            if status not in ("administrator","creator","member","restricted") or (
+                status=="restricted" and not member.get("is_member")):
+                return await self.tell("Сначала добавь бота в эту группу.",retry,mid=mid)
+            permissions=member if status=="restricted" else chat.get("permissions",{})
+            if status in ("member","restricted") and not permissions.get("can_send_messages",status=="member" and not permissions):
+                return await self.tell("Бот не может писать в эту группу. Разреши отправку сообщений.",retry,mid=mid)
+            room=self.db.room(cid)
+            allowed=bool(room and room["consent"])
+            admin=False
+            if not allowed:
+                admins=await self.api("getChatAdministrators",chat_id=cid)
+                admin=any(a["user"]["id"]==self.owner and a["status"] in ("creator","administrator") for a in admins)
+        except Failure as e:
+            reason=("Нет доступа. Проверь ID и добавь бота в группу." if e.code in (400,403)
+                    else "Telegram временно не ответил. Повтори проверку позже.")
+            return await self.tell(reason,retry,mid=mid)
+        title=chat.get("title") or str(cid)
+        label=f"{title}\nID  {cid}"
+        if allowed and room["selected"]:
+            return await self.tell(f"✓  Группа уже выбрана\n\n{label}",[back],mid=mid)
+        nonce=secrets.token_hex(8)
+        if not allowed and not admin:
+            self.form=("recheck",now()+300,nonce,cid)
+            return await self.tell(f"{label}\n\nПопроси администратора отправить в группе\n"
+                f"/enable@{self.me['username']}\n\nЗатем нажми «Проверить снова».",
+                [[button("Проверить снова","recheck:"+nonce)],back],mid=mid)
+        if confirm and confirm[4:]==(title,allowed) and now()<confirm[1]:
+            with self.db.tx():
+                if allowed:
+                    self.db.q("UPDATE pulse_rooms SET title=?,selected=1 WHERE cid=? AND consent=1",title[:60],cid)
+                else:
+                    self.db.q("""INSERT INTO pulse_rooms VALUES(?,?,1,1) ON CONFLICT(cid)
+                                 DO UPDATE SET consent=1,selected=1,title=excluded.title""",cid,title[:60])
+            state=("Публикации начнутся со следующего цикла." if self.db.settings()["due"]
+                   else "Расписание пока выключено. Для запуска используй /run.")
+            return await self.tell(f"✓  Группа добавлена\n\n{label}\n\n{state}",[back],mid=mid)
+        self.form=("addok",now()+300,nonce,cid,title,allowed)
+        action="Добавить" if allowed else "Разрешить и добавить"
+        note="Администратор уже дал разрешение." if allowed else "Ты администратор этой группы."
+        return await self.tell(f"ПУЛЬС   /   НОВЫЙ ЧАТ\n\n{label}\n\n{note}\n"
+            "По расписанию группа будет получать 4 поста каждые 2 часа круглосуточно. "
+            "Отключение в группе — /disable.",
+            [[button(action,"addok:"+nonce)],back],mid=mid)
+
     async def group(self,msg,cmd):
         if cmd not in ("/enable","/disable","/status"):
             return
@@ -651,11 +710,16 @@ class Bot:
         self.photo_mid=msg["message_id"] if cb and msg.get("photo") else None
         if cb:
             return await self.screen(cb.get("data",""),msg["message_id"])
+        if name.lower()=="/addchat":
+            arg=text[len(cmd):].strip()
+            return await self.add_chat(arg) if arg else await self.screen("addchat")
         commands={"/start":"home","/cancel":"home","/menu":"home","/posts":"posts",
                   "/chats":"rooms:0","/preview":"preview","/pause":"pause","/timer":"clock",
                   "/check":"check","/backup":"backup","/restore":"restore","/help":"help","/reports":"reports","/run":"start"}
         if name.lower() in commands and cmd==text:
             return await self.screen(commands[name.lower()])
+        if self.form and self.form[0]=="chatid":
+            return await self.add_chat(text)
         if self.form and self.form[0]=="restore":
             return await self.receive_copy(msg)
         if not self.form or self.form[0]!="input":
@@ -689,6 +753,10 @@ class Bot:
 
     async def screen(self,key,mid=None):
         old=self.form
+        if key.startswith(("addok:","recheck:")):
+            if not old or old[0] not in ("addok","recheck") or key!=old[0]+":"+old[2] or now()>=old[1]:
+                return await self.tell("Кнопка устарела. Открой /addchat снова.")
+            return await self.add_chat(str(old[3]),mid,old if old[0]=="addok" else None)
         if key.startswith(("save:","go:","apply:")) and (not old or old[0]!=key.split(":")[0] or old[2]!=key.split(":")[1]):
             return await self.tell("Кнопка устарела. Используй /menu.")
         self.form=None
@@ -761,6 +829,11 @@ class Bot:
                 await asyncio.sleep(GAP)
             return await self.tell(f"Предпросмотр   ·   {len(posts)} / 4\nПубликаций в чаты не было.",
                                    [[button("Изменить","posts")],BACK])
+        elif key=="addchat":
+            self.form=("chatid",)
+            text=("ПУЛЬС   /   ДОБАВИТЬ ПО ID\n\nДобавь бота в группу и пришли её ID одним сообщением."
+                  "\nНапример, -1001234567890\n\nПеред подключением проверь название группы.")
+            rows=[[button("‹  Чаты","rooms:0")]]
         elif key.startswith(("rooms:","pick:")):
             if key.startswith("pick:"):
                 _,cid,flag,page=key.split(":")
@@ -769,8 +842,8 @@ class Bot:
             rooms=[r for r in db.rooms() if r["consent"]]
             pages=max(1,(len(rooms)+5)//6)
             page=min(page,pages-1)
-            text=("ПУЛЬС   /   ЧАТЫ\n\nАдминистратор группы разрешает публикации командой "
-                  f"/enable@{self.me['username']}, отзывает разрешение через /disable@{self.me['username']}.\n\n"
+            text=("ПУЛЬС   /   ЧАТЫ\n\nВведи ID через /addchat или попроси администратора отправить "
+                  f"/enable@{self.me['username']} в группе. Отозвать разрешение можно через /disable@{self.me['username']}.\n\n"
                   "✓  Выбранные чаты получат следующую пачку при работающем расписании. "
                   "Нажми на чат, чтобы изменить выбор.")
             if not rooms:
@@ -778,6 +851,7 @@ class Bot:
             part=rooms[page*6:page*6+6]
             rows=[[button(("✓ " if r["selected"] else "○ ")+r["title"][:27]+f" · {str(r['cid'])[-5:]}",
                           f"pick:{r['cid']}:{1-r['selected']}:{page}")] for r in part]
+            rows.insert(0,[button("＋  Добавить по ID","addchat")])
             arrows=[]
             if page: arrows.append(button("‹",f"rooms:{page-1}"))
             if page+1<pages: arrows.append(button("›",f"rooms:{page+1}"))
@@ -821,7 +895,7 @@ class Bot:
             rows=[[button("‹  Отчёты","reports")],BACK]
         elif key=="help":
             text=("ПУЛЬС   /   Как начать\n\n1. В /posts заполни четыре слота и сохрани каждый пост.\n"
-                  f"2. В группе администратор отправляет /enable@{self.me['username']}.\n"
+                  f"2. Добавь группу через /addchat или попроси администратора отправить /enable@{self.me['username']}.\n"
                   "3. В /chats выбери чаты. Проверь /preview и подтверди /run.\n\n"
                   "Публикации в 00, 02, 04 … 22 по Алматы. /pause ставит всё на паузу. "
                   "Отключить одну группу можно в ней через /disable.\n\n"
