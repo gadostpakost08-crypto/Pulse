@@ -16,6 +16,7 @@ import time
 from collections import Counter
 from contextlib import suppress, contextmanager
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -286,7 +287,117 @@ class Telegram:
             raise Failure(0) from exc
 
 
-def parse(msg):
+def link_url(value):
+    """Проверяем адрес без сетевых запросов и не меняем параметры приглашений."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("Нет ссылки.")
+    if value.startswith(("t.me/", "telegram.me/")):
+        value="https://"+value
+    elif re.fullmatch(r"@[a-zA-Z0-9_]{1,32}",value):
+        value="https://t.me/"+value[1:]
+    if any(c.isspace() or ord(c)<32 or c in "\\\x7f" for c in value):
+        raise ValueError("Проверь пробелы в ссылке.")
+    try:
+        url=urlsplit(value)
+        if (url.scheme not in ("http","https","tg") or not url.hostname or
+                url.username is not None or url.port==0):
+            raise ValueError()
+        if url.scheme=="tg" and url.netloc.lower() not in ("resolve","user","join","privatepost"):
+            raise ValueError()
+    except ValueError:
+        raise ValueError("Нужна ссылка https://… или @username.") from None
+    return value
+
+
+def public_keyboard(markup):
+    """Клавиатура поста не может содержать команды админки или чужие callback_data."""
+    rows=[]
+    skipped=0
+    if not markup:
+        return rows,skipped
+    source=markup.get("inline_keyboard") if isinstance(markup,dict) else None
+    if not isinstance(source,list):
+        return [],1
+    for row in source:
+        if not isinstance(row,list):
+            skipped+=1
+            continue
+        out=[]
+        for item in row:
+            try:
+                if not isinstance(item,dict) or not isinstance(item.get("text"),str) or not item["text"].strip():
+                    raise ValueError()
+                kinds=set(item)-{"text","style","icon_custom_emoji_id"}
+                b={"text":item["text"]}
+                if kinds=={"url"}:
+                    b["url"]=link_url(item["url"])
+                elif kinds=={"copy_text"} and isinstance(item["copy_text"],dict):
+                    val=item["copy_text"].get("text")
+                    if not isinstance(val,str) or not 1<=len(val)<=256:
+                        raise ValueError()
+                    b["copy_text"]={"text":val}
+                else:
+                    raise ValueError()
+                if item.get("style") in ("success","danger","primary"):
+                    b["style"]=item["style"]
+                out.append(b)
+            except ValueError:
+                skipped+=1
+        if out:
+            rows.append(out)
+    return rows,skipped
+
+
+def link_rows(text):
+    rows=[]
+    for line_no,line in enumerate(text.splitlines(),1):
+        if not line.strip():
+            continue
+        row=[]
+        for part in line.split("||"):
+            label,separator,addr=part.partition("|")
+            if not separator or not label.strip() or not addr.strip():
+                raise ValueError(f"Строка {line_no}. Нужны название и ссылка через |.")
+            try:
+                row.append({"text":label.strip(),"url":link_url(addr.strip())})
+            except ValueError as err:
+                raise ValueError(f"Строка {line_no}. {err}") from None
+        rows.append(row)
+    if not rows:
+        raise ValueError("Пришли названия и ссылки текстом.")
+    return rows
+
+
+def keyboard(post):
+    return post["params"].get("reply_markup",{}).get("inline_keyboard",[])
+
+
+def keyboard_matches(post,message):
+    """Сверяем действия, не завися от цвета кнопки и завершающего / у домена."""
+    expected=keyboard(post)
+    if not expected:
+        return True
+    actual,skipped=public_keyboard(message.get("reply_markup"))
+    def target(btn):
+        if "url" not in btn:
+            return ("copy",btn["copy_text"]["text"])
+        url=urlsplit(btn["url"])
+        return ("url",url.scheme,url.netloc.lower(),url.path or "/",url.query,url.fragment)
+    def actions(rows):
+        return [[target(b) for b in row] for row in rows]
+    return not skipped and actions(expected)==actions(actual)
+
+
+def with_keyboard(post,rows):
+    params=dict(post["params"])
+    if rows:
+        params["reply_markup"]={"inline_keyboard":rows}
+    else:
+        params.pop("reply_markup",None)
+    return {"method":post["method"],"params":params}
+
+
+def parse(msg, *, warnings=None):
     if msg.get("media_group_id") or msg.get("has_protected_content"):
         raise ValueError("Пришли отдельный пост без альбома и защиты копирования.")
     params={}
@@ -308,7 +419,10 @@ def parse(msg):
     for field in ("entities","caption_entities"):
         if msg.get(field):
             params[field]=msg[field]
-    return {"method":method,"params":params}
+    rows,skipped=public_keyboard(msg.get("reply_markup"))
+    if warnings is not None and skipped:
+        warnings.append(f"Не перенесено кнопок — {skipped}. Действия другого бота можно заменить ссылками.")
+    return with_keyboard({"method":method,"params":params},rows)
 
 
 def emoji_ids(data):
@@ -331,6 +445,8 @@ def standard_post(post):
 
 def diagnose_error(code, detail):
     reason = detail.lower()
+    if "button" in reason or "reply markup" in reason or "reply_markup" in reason:
+        return "Проверь кнопки и адреса в /posts."
     if code == 403 or "chat not found" in reason or "bot is not a member" in reason:
         return "Доступ потерян. Проверь участие бота и заново дай /enable."
     if "rights" in reason or "forbidden" in reason:
@@ -400,9 +516,13 @@ def read_copy(blob, bot_id, owner):
             if row["n"] not in (1,2,3,4) or p["method"] not in (
                     "sendPhoto","sendMessage","sendVideo","sendAnimation"):
                 raise ValueError()
-            if not set(p["params"]) <= {"photo","video","animation","text","caption",
+            if not set(p["params"]) <= {"photo","video","animation","text","caption","reply_markup",
                       "entities","caption_entities","has_spoiler","show_caption_above_media","link_preview_options"}:
                 raise ValueError()
+            if "reply_markup" in p["params"]:
+                rows,skipped=public_keyboard(p["params"]["reply_markup"])
+                if skipped or not rows or p["params"]["reply_markup"]!={"inline_keyboard":rows}:
+                    raise ValueError()
         return data
     except (InvalidToken,ValueError,KeyError,TypeError,OSError,EOFError,RecursionError) as e:
         raise ValueError("Неверный ключ, бот, владелец или повреждённый файл.") from e
@@ -679,6 +799,74 @@ class Bot:
         await self.tell("Администратор разрешил 4 поста каждые 2 часа, круглосуточно. "
                         "Для остановки отправь /disable." if enabled else "Рассылка отключена.",cid=cid)
 
+    async def edit_links(self,n,post,append=False,mid=None):
+        nonce=secrets.token_hex(6)
+        self.form=("links",n,nonce,post,append)
+        current=keyboard(post)
+        label="Добавить ещё" if append else "Кнопки"
+        prompt=(f"PULSE   /   Пост {n}   ·   {label}\n\n"
+                "Пришли одним сообщением, по одной кнопке на строку.\n\n"
+                "Канал | https://t.me/username\n"
+                "Сайт | https://example.com\n\n"
+                "Для двух кнопок в одном ряду раздели их через ||. "
+                "Можно переслать пост с кнопками, чтобы взять только их.")
+        rows=[]
+        if current:
+            prompt+="\n\n"+("Добавлю новые строки в конец." if append else
+                            "Новый список заменит текущий после подтверждения.")
+            labels="\n".join("  ||  ".join(b["text"]+" | "+(b.get("url") or "копирование текста")
+                                        for b in row) for row in current)
+            prompt+="\n\nСейчас\n"+labels[:1000]+("…" if len(labels)>1000 else "")
+            rows.append([button("Заменить все" if append else "＋ Добавить ещё",
+                                ("replace:" if append else "append:")+nonce),
+                         button("Убрать все","clearlinks:"+nonce)])
+        rows.append([button("‹  К предпросмотру","draft:"+nonce),button("Отмена","posts")])
+        return await self.tell(prompt,rows,mid=mid)
+
+    async def preview_draft(self,n,post,warnings=None):
+        warnings=list(warnings or [])
+        fallback=False
+        try:
+            result=await self.publish(self.owner,post)
+            fallback=emoji_ids(post["params"])!=emoji_ids(result)
+        except Failure as err:
+            if err.code!=400 or not emoji_ids(post["params"]):
+                return await self.preview_failed(n,post,err)
+            fallback=True
+        if fallback:
+            post=standard_post(post)
+            try:
+                result=await self.publish(self.owner,post)
+            except Failure as err:
+                return await self.preview_failed(n,post,err)
+            warnings.append("Telegram не сохранил Premium-эмодзи. Проверь вариант с обычными символами.")
+        rows=keyboard(post)
+        if rows and not keyboard_matches(post,result):
+            return await self.preview_failed(n,post,Failure(400,detail="reply markup"))
+        nonce=secrets.token_hex(6)
+        self.form=("save",n,nonce,post)
+        count=sum(map(len,rows))
+        existing=self.db.posts().get(str(n))
+        if not count and existing and keyboard(existing):
+            warnings.append("В сохранённой версии есть кнопки. После замены они исчезнут.")
+        title=f"Пост {n}   /   Предпросмотр выше.\nКнопок под постом — {count}."
+        if not count:
+            title+=" Если они нужны, нажми «Кнопки»."
+        if warnings:
+            title+="\n\n"+"\n".join(warnings)
+        save="Сохранить без Premium" if fallback else "Сохранить"
+        await self.tell(title+"\n\nСохранить для следующего цикла?",
+                        [[button(save,"save:"+nonce),button("🔗 Кнопки","linkedit:"+nonce)],
+                         [button("Изменить пост",f"edit:{n}"),button("Отмена","posts")]])
+
+    async def preview_failed(self,n,post,err):
+        if keyboard(post) and err.code==400:
+            await self.tell("Telegram не подтвердил предпросмотр с кнопками. Проверь адреса и количество кнопок. "
+                            "Сохранённый пост не изменён.")
+            return await self.edit_links(n,post)
+        return await self.tell("Предпросмотр недоступен. Сохранённый пост не изменён. Повтори попытку.",
+                               [[button("К постам","posts")]])
+
     async def handle(self,update):
         if "my_chat_member" in update:
             change=update["my_chat_member"]
@@ -722,37 +910,41 @@ class Bot:
             return await self.add_chat(text)
         if self.form and self.form[0]=="restore":
             return await self.receive_copy(msg)
+        if self.form and self.form[0]=="links":
+            _,n,nonce,post,append=self.form
+            if msg.get("reply_markup"):
+                new,skipped=public_keyboard(msg["reply_markup"])
+                if not new or skipped:
+                    return await self.tell("Не все кнопки доступны. Пришли список ссылок текстом или нажми /posts.")
+            elif msg.get("forward_origin"):
+                return await self.tell("В пересылке нет кнопок. Пришли их текстом в формате Название | ссылка.")
+            else:
+                try:
+                    new=link_rows(text)
+                except ValueError as err:
+                    return await self.tell(str(err)+"\n\nПример\nКанал | https://t.me/username")
+            return await self.preview_draft(n,with_keyboard(post,(keyboard(post) if append else [])+new))
         if not self.form or self.form[0]!="input":
             return await self.tell("Выбери номер поста в /posts.")
         n=self.form[1]
+        warnings=[]
         try:
-            post=parse(msg)
+            post=parse(msg,warnings=warnings)
         except ValueError as e:
             return await self.tell(str(e))
-        fallback=False
-        try:
-            result=await self.publish(self.owner,post)
-            fallback=emoji_ids(post["params"])!=emoji_ids(result)
-        except Failure as err:
-            if err.code!=400 or not emoji_ids(post["params"]):
-                return await self.tell("Не удалось показать пост. Проверь формат и пришли ещё раз. Старый пост сохранён.")
-            fallback=True
-        if fallback:
-            post=standard_post(post)
-            try:
-                await self.publish(self.owner,post)
-            except Failure:
-                return await self.tell("Повторный просмотр недоступен. Старый пост сохранён. Пришли вариант с обычными эмодзи.")
-        nonce=secrets.token_hex(6)
-        self.form=("save",n,nonce,post)
-        title=("Telegram не сохранил Premium-эмодзи. Выше показана версия с обычными символами. "
-               "Остальное форматирование передано без изменений." if fallback else "Предпросмотр выше.")
-        await self.tell(f"Пост {n}   /   {title}\n\nСохранить для следующего цикла?",
-                        [[button("Сохранить без Premium" if fallback else "Сохранить","save:"+nonce)],
-                         [button("Изменить",f"edit:{n}"),button("Отмена","posts")]])
+        return await self.preview_draft(n,post,warnings)
 
     async def screen(self,key,mid=None):
         old=self.form
+        action,_,token=key.partition(":")
+        if action in ("linkedit","append","replace","clearlinks","draft"):
+            expected="save" if action=="linkedit" else "links"
+            if not old or old[0]!=expected or token!=old[2]:
+                return await self.tell("Этот черновик закрыт. Открой /posts.")
+            n,post=old[1],old[3]
+            if action in ("draft","clearlinks"):
+                return await self.preview_draft(n,post if action=="draft" else with_keyboard(post,[]))
+            return await self.edit_links(n,post,append=action=="append",mid=mid)
         if key.startswith(("addok:","recheck:")):
             if not old or old[0] not in ("addok","recheck") or key!=old[0]+":"+old[2] or now()>=old[1]:
                 return await self.tell("Кнопка устарела. Открой /addchat снова.")
@@ -807,13 +999,24 @@ class Bot:
                 data=p["params"]
                 excerpt=" ".join((data.get("text") or data.get("caption") or "Без подписи").split())
                 text+=f"\n{n}   {kinds[p['method']]}   ·   "+excerpt[:47]+("…" if len(excerpt)>47 else "")
-            text+="\n\nВыбери позицию. Замена вступит в силу со следующего цикла."
-            rows=[[button(f"{n}   ·   "+kinds.get(posts.get(str(n),{}).get("method"),"Добавить"),f"edit:{n}")]
-                  for n in range(1,5)]+[[button("Посмотреть все","preview")],BACK]
+            text+="\n\nСлева — замена поста, справа — его кнопки. Изменения действуют со следующего цикла."
+            rows=[]
+            for n in range(1,5):
+                p=posts.get(str(n))
+                row=[button(f"{n}   ·   "+(kinds[p["method"]] if p else "Добавить"),f"edit:{n}")]
+                if p:
+                    row.append(button(f"🔗 Кнопки · {sum(map(len,keyboard(p)))}",f"links:{n}"))
+                rows.append(row)
+            rows+=[[button("Посмотреть все","preview")],BACK]
+        elif key in ("links:1","links:2","links:3","links:4"):
+            p=db.posts().get(key[-1])
+            if not p:
+                return await self.tell("Сначала загрузи пост в /posts.")
+            return await self.edit_links(int(key[-1]),p,mid=mid)
         elif key in ("edit:1","edit:2","edit:3","edit:4"):
             n=int(key[-1])
             self.form=("input",n)
-            text=f"ПОСТ   /   {n}\n\nПришли одно сообщение с текстом, фото, видео или GIF. Подпись добавь сразу к файлу."
+            text=f"ПОСТ   /   {n}\n\nПришли текст, фото, видео или GIF с подписью. Кнопки со ссылками можно добавить после предпросмотра."
             rows=[[button("Отмена","posts")]]
         elif key.startswith("save:"):
             db.save(old[1],old[3])
@@ -821,13 +1024,16 @@ class Bot:
             rows=[[button("К постам","posts"),button("Предпросмотр","preview")],BACK]
         elif key=="preview":
             posts=db.posts()
+            issues=[]
             for n,post in posts.items():
                 try:
-                    await self.publish(self.owner,post)
+                    result=await self.publish(self.owner,post)
+                    if not keyboard_matches(post,result):
+                        issues.append(f"Пост {n} · Telegram не подтвердил кнопки. Проверь /posts.")
                 except Failure:
                     return await self.tell(f"Не удалось показать пост {n}. Проверь его в /posts.",[BACK])
                 await asyncio.sleep(GAP)
-            return await self.tell(f"Предпросмотр   ·   {len(posts)} / 4\nПубликаций в чаты не было.",
+            return await self.tell("\n".join([f"Предпросмотр   ·   {len(posts)} / 4\nПубликаций в чаты не было.",*issues]),
                                    [[button("Изменить","posts")],BACK])
         elif key=="addchat":
             self.form=("chatid",)
@@ -939,6 +1145,8 @@ class Bot:
                 mid=result.get("message_id")
                 if not mid:
                     state,detail="unknown","Telegram не вернул ID"
+                elif not keyboard_matches(posts[str(n)],result):
+                    detail=f"№{n} · Telegram не подтвердил кнопки. Проверь пост в группе."
                 elif emoji_ids(posts[str(n)]["params"])!=emoji_ids(result):
                     detail=f"№{n} · изменены Premium-эмодзи"
             except Failure as e:
